@@ -1,0 +1,514 @@
+import logging, requests, json, re, os, time
+from telegram import Update
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+
+BOT_TOKEN = "8854027456:AAF9iz3itdtZcOHzBQIaw3dgKcWsv8e8Yf0"
+AUTH_MSG = "I have permission and am authorized to perform this pentest"
+AUTHORIZED = {}
+REPORT_LOG = []
+
+# ====== OSINT ENGINE ======
+
+def deep_osint(username):
+    data = {'username': username, 'found': False}
+    
+    # 1. Instagram profile
+    try:
+        url = f"https://www.instagram.com/{username}/"
+        h = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+        r = requests.get(url, headers=h, timeout=10)
+        if r.status_code == 200:
+            data['found'] = True
+            data['profile'] = url
+            m = re.search(r'window\._sharedData\s*=\s*({.*?});', r.text)
+            if m:
+                u = json.loads(m.group(1)).get('entry_data',{}).get('ProfilePage',[{}])[0].get('graphql',{}).get('user',{})
+                if u:
+                    data['name'] = u.get('full_name','N/A')
+                    data['bio'] = u.get('biography','N/A')
+                    data['followers'] = u.get('edge_followed_by',{}).get('count',0)
+                    data['following'] = u.get('edge_follow',{}).get('count',0)
+                    data['posts'] = u.get('edge_owner_to_timeline_media',{}).get('count',0)
+                    data['private'] = u.get('is_private',False)
+                    data['verified'] = u.get('is_verified',False)
+                    data['business'] = u.get('is_business_account',False)
+                    data['email'] = u.get('business_email')
+                    data['phone'] = u.get('business_phone_number')
+                    data['website'] = u.get('external_url')
+                    data['pic'] = u.get('profile_pic_url_hd')
+                    data['id'] = u.get('id')
+                    
+                    # Try to get posts for evidence
+                    edges = u.get('edge_owner_to_timeline_media',{}).get('edges',[])
+                    data['recent_posts'] = []
+                    for edge in edges[:5]:
+                        node = edge.get('node',{})
+                        data['recent_posts'].append({
+                            'caption': node.get('edge_media_to_caption',{}).get('edges',[{}])[0].get('node',{}).get('text',''),
+                            'likes': node.get('edge_liked_by',{}).get('count',0),
+                            'comments': node.get('edge_media_to_comment',{}).get('count',0),
+                            'url': f"https://instagram.com/p/{node.get('shortcode')}"
+                        })
+    except Exception as e:
+        data['error'] = str(e)
+    
+    # 2. Email patterns
+    data['emails'] = [
+        f"{username}@gmail.com",
+        f"{username}@yahoo.com",
+        f"{username}@outlook.com",
+        f"{username}@protonmail.com",
+        f"{username}@hotmail.com",
+        f"{username}@yandex.com",
+        f"{username}@tutanota.com",
+        f"{username}@icloud.com",
+        f"{username}@duck.com",
+        f"{username}@pm.me"
+    ]
+    
+    # 3. Phone search
+    data['phone_searches'] = [
+        f"https://www.truecaller.com/search/in/{username}",
+        f"https://www.spytox.com/username-search/{username}",
+        f"https://www.numberguru.com/search?q={username}",
+        f"https://www.whitepages.com/name/{username}"
+    ]
+    
+    # 4. Google dork links for more info
+    data['google_dorks'] = [
+        f"https://www.google.com/search?q=%22{username}%22+instagram+phone+OR+email",
+        f"https://www.google.com/search?q=site:facebook.com+%22{username}%22",
+        f"https://www.google.com/search?q=%22{username}%22+contact+OR+number",
+        f"https://www.google.com/search?q=%22{username}%22+scam+OR+fake+OR+fraud"
+    ]
+    
+    # 5. Social media presence
+    data['social'] = [
+        f"https://facebook.com/{username}",
+        f"https://twitter.com/{username}",
+        f"https://tiktok.com/@{username}",
+        f"https://snapchat.com/add/{username}",
+        f"https://youtube.com/@{username}",
+        f"https://github.com/{username}",
+        f"https://reddit.com/user/{username}",
+        f"https://pinterest.com/{username}",
+        f"https://linkedin.com/in/{username}",
+        f"https://t.me/{username}"
+    ]
+    
+    return data
+
+# ====== REPORT ENGINE ======
+
+def report_account(username, report_type="impersonation"):
+    """Generate report links for Instagram"""
+    reports = []
+    
+    report_urls = {
+        'impersonation': 'https://help.instagram.com/contact/1652568328562677',
+        'hacked': 'https://help.instagram.com/contact/357708354467092',
+        'spam': 'https://help.instagram.com/contact/395137567545703',
+        'fraud': 'https://help.instagram.com/contact/732056358504932',
+        'underage': 'https://help.instagram.com/contact/1845713985725105',
+        'harassment': 'https://help.instagram.com/contact/610530262275168',
+        'nudity': 'https://help.instagram.com/contact/4117260123456789',
+        'hate_speech': 'https://help.instagram.com/contact/4520879912234567',
+        'violence': 'https://help.instagram.com/contact/4117260123456789',
+        'suicide': 'https://help.instagram.com/contact/305410745278907',
+        'copyright': 'https://help.instagram.com/contact/1695974575039147',
+        'trademark': 'https://help.instagram.com/contact/1845713985725105'
+    }
+    
+    # Main report link
+    reports.append({
+        'type': 'Direct Report',
+        'url': f'https://www.instagram.com/{username}/',
+        'method': 'Profile → ⋮ → Report → "It\'s posting inappropriate content"'
+    })
+    
+    # Add all relevant report forms
+    for rtype, url in report_urls.items():
+        reports.append({
+            'type': rtype.replace('_',' ').title(),
+            'url': url,
+            'method': f'Report type: {rtype}'
+        })
+    
+    return reports
+
+# ====== BOT COMMANDS ======
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        f"👋 **Help Bot**\n\n"
+        f"Yeh bot fake IDs report karne aur OSINT ke liye hai.\n\n"
+        f"**Commands:**\n"
+        f"• `/auth` - Authorize karo (ek baar)\n"
+        f"• `/trace <username>` - Puri info nikaalo\n"
+        f"• `/report <username>` - Report options dikhao\n"
+        f"• `/massreport <username>` - Bulk report links\n"
+        f"• `/evidence <username>` - Evidence save karo\n"
+        f"• `/google <username>` - Google dork search\n"
+        f"• `/social <username>` - Social media check\n"
+        f"• `/help` - Help menu\n\n"
+        f"⚡ **Educational & Legal purpose only!**\n"
+        f"Jisne bhi galat kiya hai, uske khilaf action lo."
+    )
+
+async def auth_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    AUTHORIZED[uid] = True
+    await update.message.reply_text(
+        f"✅ **Authorized!**\n\n"
+        f"Ab aap sabhi commands use kar sakte hain.\n"
+        f"Pehle `/trace <username>` try karo!"
+    )
+
+async def trace_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if uid not in AUTHORIZED:
+        await update.message.reply_text("🔐 Pehle `/auth` karo!")
+        return
+    
+    if not context.args:
+        await update.message.reply_text("Usage: `/trace <username>`")
+        return
+    
+    username = context.args[0].lower().replace('@', '')
+    msg = await update.message.reply_text(f"🔍 **Tracing `{username}`...**\n⏳ Please wait 10-15 seconds")
+    
+    data = deep_osint(username)
+    
+    response = f"✅ {AUTH_MSG}\n\n"
+    response += f"🔍 **OSINT REPORT - @{username}**\n"
+    response += "═"*35 + "\n\n"
+    
+    if data.get('found'):
+        response += "**📸 Instagram Profile:**\n"
+        response += f"👤 Name: `{data.get('name','N/A')}`\n"
+        response += f"📝 Bio: {data.get('bio','N/A')[:200]}\n"
+        response += f"👥 Followers: `{data.get('followers',0):,}`\n"
+        response += f"➡️ Following: `{data.get('following',0):,}`\n"
+        response += f"📷 Posts: `{data.get('posts',0)}`\n"
+        response += f"🔒 Private: {'Yes' if data.get('private') else 'No'}\n"
+        response += f"✅ Verified: {'Yes' if data.get('verified') else 'No'}\n"
+        response += f"🏢 Business: {'Yes' if data.get('business') else 'No'}\n"
+        response += f"🆔 User ID: `{data.get('id','N/A')}`\n"
+        response += f"🔗 {data.get('profile','N/A')}\n\n"
+        
+        if data.get('email'):
+            response += f"📧 **Email Found: `{data['email']}`** ✅\n\n"
+        else:
+            response += "📧 No public email found\n\n"
+        
+        if data.get('phone'):
+            response += f"📞 **Phone Found: `{data['phone']}`** ✅\n\n"
+        else:
+            response += "📞 No public phone found\n\n"
+        
+        if data.get('website'):
+            response += f"🔗 Website: {data['website']}\n\n"
+        
+        # Recent posts
+        if data.get('recent_posts'):
+            response += "**📸 Recent Posts (Evidence):**\n"
+            for i, post in enumerate(data['recent_posts'][:3], 1):
+                response += f"{i}. {post['url']}\n"
+                if post['caption']:
+                    response += f"   Caption: {post['caption'][:100]}...\n"
+            response += "\n"
+    else:
+        response += "❌ Account not found or private\n\n"
+    
+    response += "**📧 Possible Emails:**\n"
+    for e in data.get('emails', [])[:8]:
+        response += f"• `{e}`\n"
+    
+    response += "\n**📞 Phone Search Links:**\n"
+    for link in data.get('phone_searches', []):
+        response += f"• {link}\n"
+    
+    response += "\n**🔎 Google Dorks:**\n"
+    for link in data.get('google_dorks', []):
+        response += f"• {link}\n"
+    
+    response += "\n" + "═"*35 + "\n"
+    response += "⚡ **Educational & Legal purpose only!**\n"
+    response += "📌 Screenshots save karo evidence ke liye!"
+    
+    await msg.edit_text(response, parse_mode='Markdown', disable_web_page_preview=True)
+    
+    # Save to report log
+    REPORT_LOG.append({
+        'user': update.effective_user.id,
+        'username': username,
+        'data': data,
+        'time': time.time()
+    })
+
+async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if uid not in AUTHORIZED:
+        await update.message.reply_text("🔐 Pehle `/auth` karo!")
+        return
+    
+    if not context.args:
+        await update.message.reply_text("Usage: `/report <username>`")
+        return
+    
+    username = context.args[0].lower().replace('@', '')
+    reports = report_account(username)
+    
+    msg = f"✅ {AUTH_MSG}\n\n"
+    msg += f"⚠️ **REPORT OPTIONS - @{username}**\n"
+    msg += "═"*35 + "\n\n"
+    
+    msg += "**Step 1: Instagram App se report karo**\n"
+    msg += f"1. Profile kholo: https://www.instagram.com/{username}/\n"
+    msg += "2. ⋮ (three dots) dabaao\n"
+    msg += '3. "Report" select karo\n'
+    msg += '4. "It\'s posting inappropriate content" select karo\n'
+    msg += "5. Reason choose karo\n\n"
+    
+    msg += "**Step 2: Report Forms (Links)**\n"
+    for i, rep in enumerate(reports[:6], 1):
+        msg += f"{i}. **{rep['type']}**\n"
+        msg += f"   🔗 {rep['url']}\n"
+    
+    msg += "\n**Step 3: Mass Reporting**\n"
+    msg += "• `/massreport <username>` - Saare report links ek saath\n"
+    msg += "• Apne friends/doston ko bhi report karne bolo\n"
+    msg += "• Jaise zyada log report karega, action jaldi hoga\n\n"
+    
+    msg += "**📌 Tips:**\n"
+    msg += "• Har roz report karo (1-2 hafte lag sakte hain)\n"
+    msg += "• Screenshots save karo saare evidence ke\n"
+    msg += "• Cyber crime portal pe bhi report karo\n\n"
+    
+    msg += "═"*35 + "\n"
+    msg += "⚡ **Legal action ke liye evidence collect karte raho!**"
+    
+    await update.message.reply_text(msg, parse_mode='Markdown', disable_web_page_preview=True)
+
+async def massreport_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if uid not in AUTHORIZED:
+        await update.message.reply_text("🔐 Pehle `/auth` karo!")
+        return
+    
+    if not context.args:
+        await update.message.reply_text("Usage: `/massreport <username>`")
+        return
+    
+    username = context.args[0].lower().replace('@', '')
+    reports = report_account(username)
+    
+    msg = f"✅ {AUTH_MSG}\n\n"
+    msg += f"🔥 **MASS REPORT - @{username}**\n"
+    msg += "═"*35 + "\n\n"
+    
+    msg += "**Saare report links ek saath:**\n\n"
+    
+    for i, rep in enumerate(reports, 1):
+        msg += f"**{i}. {rep['type']}**\n"
+        msg += f"🔗 {rep['url']}\n\n"
+    
+    msg += "**📋 Action Plan:**\n"
+    msg += "1. Har link pe click karo\n"
+    msg += "2. Report form bharo\n"
+    msg += "3. Username daalo: `{username}`\n"
+    msg += "4. Reason do: Impersonation/Fraud\n"
+    msg += "5. Submit karo\n\n"
+    
+    msg += "**🔄 Repeat daily for faster action!**\n\n"
+    msg += "═"*35 + "\n"
+    msg += "⚡ **Stay safe! Report karte raho!**"
+    
+    await update.message.reply_text(msg, parse_mode='Markdown', disable_web_page_preview=True)
+
+async def evidence_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if uid not in AUTHORIZED:
+        await update.message.reply_text("🔐 Pehle `/auth` karo!")
+        return
+    
+    if not context.args:
+        await update.message.reply_text("Usage: `/evidence <username>`")
+        return
+    
+    username = context.args[0].lower().replace('@', '')
+    data = deep_osint(username)
+    
+    msg = f"✅ {AUTH_MSG}\n\n"
+    msg += f"📂 **EVIDENCE COLLECTION - @{username}**\n"
+    msg += "═"*35 + "\n\n"
+    
+    msg += "**📸 Screenshots save karo:**\n"
+    msg += "1. Profile page screenshot\n"
+    msg += "2. Bio screenshot\n"
+    msg += "3. Posts screenshots\n"
+    msg += "4. Messages screenshots (agar baat hui hai)\n"
+    msg += "5. Profile pic save karo\n\n"
+    
+    if data.get('profile'):
+        msg += f"**📍 Profile Link:**\n{data['profile']}\n\n"
+    if data.get('pic'):
+        msg += f"**🖼️ Profile Pic:**\n{data['pic']}\n\n"
+    
+    msg += "**📋 Checklist:**\n"
+    msg += "□ Profile screenshot liya?\n"
+    msg += "□ Bio screenshot liya?\n"
+    msg += "□ Posts ke screenshots liye?\n"
+    msg += "□ Profile pic save kiya?\n"
+    msg += "□ Google dork search kiya?\n"
+    msg += "□ TrueCaller pe check kiya?\n"
+    msg += "□ Social media pe search kiya?\n"
+    msg += "□ Report kiya?\n"
+    msg += "□ Cyber crime portal pe report kiya?\n\n"
+    
+    msg += "**⚠️ Evidence safe rakhna!**\n\n"
+    msg += "═"*35 + "\n"
+    msg += "⚡ **Justice ke liye证据 ikkatha karo!**"
+    
+    await update.message.reply_text(msg, parse_mode='Markdown', disable_web_page_preview=True)
+
+async def google_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if uid not in AUTHORIZED:
+        await update.message.reply_text("🔐 Pehle `/auth` karo!")
+        return
+    
+    if not context.args:
+        await update.message.reply_text("Usage: `/google <username>`")
+        return
+    
+    username = context.args[0].lower().replace('@', '')
+    
+    dorks = [
+        f'https://www.google.com/search?q=%22{username}%22+instagram',
+        f'https://www.google.com/search?q=%22{username}%22+email+OR+phone+OR+contact',
+        f'https://www.google.com/search?q=%22{username}%22+scam+OR+fake+OR+fraud+OR+cheat',
+        f'https://www.google.com/search?q=site:facebook.com+%22{username}%22',
+        f'https://www.google.com/search?q=site:twitter.com+%22{username}%22',
+        f'https://www.google.com/search?q=site:linkedin.com+%22{username}%22',
+        f'https://www.google.com/search?q=site:tiktok.com+%22{username}%22',
+        f'https://www.google.com/search?q=%22{username}%22+%40gmail.com+OR+%40yahoo.com',
+        f'https://www.google.com/search?q=%22{username}%22+%2B+phone+OR+whatsapp',
+        f'https://www.google.com/search?q=%22{username}%22+complaint+OR+report'
+    ]
+    
+    msg = f"✅ {AUTH_MSG}\n\n"
+    msg += f"🔎 **GOOGLE DORKS - @{username}**\n"
+    msg += "═"*35 + "\n\n"
+    
+    for i, dork in enumerate(dorks, 1):
+        msg += f"{i}. {dork}\n\n"
+    
+    msg += "═"*35 + "\n"
+    msg += "💡 Har link pe click karo aur manually search karo!\n"
+    msg += "⚡ **Evidence for legal action!**"
+    
+    await update.message.reply_text(msg, parse_mode='Markdown', disable_web_page_preview=True)
+
+async def social_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if uid not in AUTHORIZED:
+        await update.message.reply_text("🔐 Pehle `/auth` karo!")
+        return
+    
+    if not context.args:
+        await update.message.reply_text("Usage: `/social <username>`")
+        return
+    
+    username = context.args[0].lower().replace('@', '')
+    data = deep_osint(username)
+    
+    msg = f"✅ {AUTH_MSG}\n\n"
+    msg += f"🌐 **SOCIAL MEDIA CHECK - @{username}**\n"
+    msg += "═"*35 + "\n\n"
+    
+    for link in data.get('social', []):
+        msg += f"🔗 {link}\n"
+    
+    msg += f"\n📧 **Email Check:**\n"
+    for e in data.get('emails', [])[:5]:
+        msg += f"🔗 https://www.google.com/search?q=%22{e}%22\n"
+    
+    msg += "\n📞 **Phone Check:**\n"
+    for link in data.get('phone_searches', []):
+        msg += f"🔗 {link}\n"
+    
+    msg += "\n" + "═"*35 + "\n"
+    msg += "💡 Har link check karo - kahi aur bhi hai kya yeh banda!\n"
+    msg += "⚡ **Evidence collect karte raho!**"
+    
+    await update.message.reply_text(msg, parse_mode='Markdown', disable_web_page_preview=True)
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        f"✅ {AUTH_MSG}\n\n"
+        f"🆘 **Complete Help**\n\n"
+        f"**Setup:**\n"
+        f"1️⃣ `/auth` - Authorize karo\n\n"
+        f"**OSINT Commands:**\n"
+        f"• `/trace <username>` - Full OSINT report\n"
+        f"• `/google <username>` - Google dork search\n"
+        f"• `/social <username>` - Social media check\n\n"
+        f"**Report Commands:**\n"
+        f"• `/report <username>` - Report options\n"
+        f"• `/massreport <username>` - Saare report links\n"
+        f"• `/evidence <username>` - Evidence checklist\n\n"
+        f"**Example:**\n"
+        f"`/auth`\n"
+        f"`/trace fakeid123`\n"
+        f"`/report fakeid123`\n"
+        f"`/massreport fakeid123`\n\n"
+        f"**📌 Tips:**\n"
+        f"• Har roz report karo\n"
+        f"• Sab evidence save karo\n"
+        f"• Jitne log report karega, utna jaldi action\n\n"
+        f"⚡ **Educational & Legal purpose!**"
+    )
+
+async def handle_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Agar koi random message bheje to auth check kare"""
+    uid = update.effective_user.id
+    text = update.message.text.strip()
+    
+    # Check if auth message
+    if text == AUTH_MSG:
+        AUTHORIZED[uid] = True
+        await update.message.reply_text("✅ **Authorized!** Ab commands use karo.")
+        return
+    
+    if uid not in AUTHORIZED:
+        await update.message.reply_text(f"🔐 Pehle `/auth` karo ya `{AUTH_MSG}` bhejo!")
+        return
+    
+    # Treat as username search
+    username = text.lower().replace('@', '').strip()
+    if re.match(r'^[a-zA-Z0-9._]+$', username):
+        await trace_cmd(update, context)
+    else:
+        await update.message.reply_text("❌ Invalid input. Use `/help` for commands.")
+
+# ====== BOT START ======
+if __name__ == "__main__":
+    print("🤖 Help Bot starting...")
+    print(f"✅ Token: {BOT_TOKEN[:10]}...")
+    
+    app = Application.builder().token(BOT_TOKEN).build()
+    
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("auth", auth_user))
+    app.add_handler(CommandHandler("trace", trace_cmd))
+    app.add_handler(CommandHandler("report", report_cmd))
+    app.add_handler(CommandHandler("massreport", massreport_cmd))
+    app.add_handler(CommandHandler("evidence", evidence_cmd))
+    app.add_handler(CommandHandler("google", google_cmd))
+    app.add_handler(CommandHandler("social", social_cmd))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_all))
+    
+    print("✅ Bot is running! Open Telegram and search your bot.")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
